@@ -135,7 +135,7 @@ void init_gpio(void)
     gpio_config_t in_165_conf = {
         .pin_bit_mask = (1ULL << Q7_PIN),
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_up_en = 0,
         .pull_down_en = 0,
         .intr_type = GPIO_INTR_DISABLE
     };
@@ -162,8 +162,8 @@ void init_gpio(void)
 // Задача обработки кнопок 74HC165
 void hc165_task(void *pvParameters)
 {
-    uint8_t last_button_state = 0xFF;
-    uint8_t button_processed = 0xFF;
+    uint8_t last_button_state = 0x00;
+    uint8_t button_processed = 0x00;
     
     while (1)
     {
