@@ -4,6 +4,7 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 
 // Переключатель режима (фиксация)
@@ -30,6 +31,9 @@
 
 static const char *TAG = "LED_CONTROL";
 
+// Мьютекс для защиты доступа к 74HC595 и current_led_state
+static SemaphoreHandle_t led_mutex = NULL;
+
 // Флаги режимов
 static volatile bool running_light_mode = false;
 static volatile bool is_165_mode_active = false;
@@ -38,7 +42,8 @@ static uint8_t manual_led_position = 0x80;
 static uint8_t running_light_position = 0x01;
 
 // Функция для отправки данных в 74HC595 (MSB first)
-void send_to_595(uint8_t data)
+// ВНИМАНИЕ: Эта функция должна вызываться только с захваченным мьютексом!
+static void send_to_595_unsafe(uint8_t data)
 {
     for (int i = 0; i < 8; i++)
     {
@@ -50,6 +55,20 @@ void send_to_595(uint8_t data)
     gpio_set_level(STCP_PIN, 1);
     gpio_set_level(STCP_PIN, 0);
     current_led_state = data;
+}
+
+// Потокобезопасная функция для отправки данных в 74HC595
+void send_to_595(uint8_t data)
+{
+    if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+        send_to_595_unsafe(data);
+        xSemaphoreGive(led_mutex);
+    }
+    else
+    {
+        ESP_LOGW(TAG, "Не удалось захватить мьютекс для send_to_595");
+    }
 }
 
 // Функция для чтения данных из 74HC165
@@ -146,15 +165,15 @@ void init_gpio(void)
     gpio_set_level(CP_PIN, 0);
     enable_165(false);
     
-    // Тест
+    // Тест (мьютекс ещё не создан, используем unsafe версию напрямую)
     ESP_LOGI(TAG, "Тест светодиодов...");
     for (int i = 0; i < 3; i++) {
-        send_to_595(0xAA);
+        send_to_595_unsafe(0xAA);
         vTaskDelay(pdMS_TO_TICKS(200));
-        send_to_595(0x55);
+        send_to_595_unsafe(0x55);
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    send_to_595(0x00);
+    send_to_595_unsafe(0x00);
     
     ESP_LOGI(TAG, "Инициализация завершена");
 }
@@ -180,11 +199,16 @@ void hc165_task(void *pvParameters)
                 // Если нажали (1→0) и еще не обрабатывали
                 if (last_bit == 1 && current_bit == 0 && processed_bit == 0)
                 {
-                    current_led_state ^= (1 << i);
+                    // Защита мьютексом при изменении current_led_state и отправке
+                    if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+                    {
+                        current_led_state ^= (1 << i);
+                        send_to_595_unsafe(current_led_state);
+                        xSemaphoreGive(led_mutex);
+                        
+                        ESP_LOGI(TAG, "74HC165: Кнопка %d нажата", i);
+                    }
                     button_processed |= (1 << i);
-                    
-                    ESP_LOGI(TAG, "74HC165: Кнопка %d нажата", i);
-                    send_to_595(current_led_state);
                 }
                 
                 // Если отпустили - сбрасываем флаг
@@ -225,11 +249,15 @@ void esp32_buttons_task(void *pvParameters)
             {
                 if ((current_time - last_press_time_btn1) > pdMS_TO_TICKS(DEBOUNCE_MS))
                 {
-                    running_light_mode = false;
-                    current_led_state = manual_led_position;
-                    send_to_595(manual_led_position);
-                    
-                    ESP_LOGI(TAG, "ESP32: SWITCH_LED - LED=0x%02X", manual_led_position);
+                    if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+                    {
+                        running_light_mode = false;
+                        current_led_state = manual_led_position;
+                        send_to_595_unsafe(manual_led_position);
+                        xSemaphoreGive(led_mutex);
+                        
+                        ESP_LOGI(TAG, "ESP32: SWITCH_LED - LED=0x%02X", manual_led_position);
+                    }
                     
                     manual_led_position = manual_led_position >> 1;
                     if (manual_led_position == 0) manual_led_position = 0x80;
@@ -254,8 +282,12 @@ void esp32_buttons_task(void *pvParameters)
                     }
                     else
                     {
-                        send_to_595(0x00);
-                        current_led_state = 0;
+                        if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+                        {
+                            send_to_595_unsafe(0x00);
+                            current_led_state = 0;
+                            xSemaphoreGive(led_mutex);
+                        }
                         ESP_LOGI(TAG, "ESP32: RUN_LED - останов");
                     }
                     
@@ -280,8 +312,12 @@ void running_lights_task(void *pvParameters)
     {
         if (!is_165_mode_active && running_light_mode)
         {
-            current_led_state = running_light_position;
-            send_to_595(running_light_position);
+            if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+            {
+                current_led_state = running_light_position;
+                send_to_595_unsafe(running_light_position);
+                xSemaphoreGive(led_mutex);
+            }
             
             running_light_position = running_light_position << 1;
             if (running_light_position == 0) running_light_position = 0x01;
@@ -319,16 +355,25 @@ void mode_manager_task(void *pvParameters)
                 uint8_t init_state = read_from_165();
                 ESP_LOGI(TAG, "Начальное состояние 74HC165: 0x%02X", init_state);
                 
-                send_to_595(0x00);
-                current_led_state = 0;
+                if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+                {
+                    send_to_595_unsafe(0x00);
+                    current_led_state = 0;
+                    xSemaphoreGive(led_mutex);
+                }
             }
             else
             {
                 ESP_LOGI(TAG, "Режим: ESP32");
                 enable_165(false);
                 manual_led_position = 0x80;
-                send_to_595(0x00);
-                current_led_state = 0;
+                
+                if (xSemaphoreTake(led_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
+                {
+                    send_to_595_unsafe(0x00);
+                    current_led_state = 0;
+                    xSemaphoreGive(led_mutex);
+                }
             }
             
             last_mode = current_mode;
@@ -343,6 +388,15 @@ void app_main(void)
     ESP_LOGI(TAG, "Запуск приложения");
     
     init_gpio();
+    
+    // Создание мьютекса для защиты доступа к 74HC595
+    led_mutex = xSemaphoreCreateMutex();
+    if (led_mutex == NULL)
+    {
+        ESP_LOGE(TAG, "Не удалось создать мьютекс!");
+        return;
+    }
+    ESP_LOGI(TAG, "Мьютекс создан");
     
     xTaskCreate(mode_manager_task, "mode_manager", 4096, NULL, 3, NULL);
     xTaskCreate(hc165_task, "hc165_task", 4096, NULL, 2, NULL);
